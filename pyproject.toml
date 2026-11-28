@@ -1,0 +1,10 @@
+[project]
+name = "ahswar"
+version = "1.0.1"
+description = "Fast local file search for Windows"
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
