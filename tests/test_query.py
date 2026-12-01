@@ -160,7 +160,7 @@ def test_empty_folders_only_narrowing_and_abort() -> None:
     assert aborted is None
 
 def test_version_and_startup_defaults() -> None:
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.0.2"
     cfg = AppSettings()
     assert cfg.start_with_windows is False
     assert cfg.start_in_background is True
@@ -785,3 +785,109 @@ def test_db_save_concurrent_struct_change_and_recovery(tmp_path: Path, monkeypat
     healed = FileIndex()
     assert db_mod.load_index(healed, db_file) is True
     assert healed.count == idx.count
+
+def test_relative_dm_parent_depth_len_and_validation() -> None:
+    import datetime as dt
+    from ahswar.core.query import validate_search_query
+
+    idx = FileIndex()
+    now_dt = dt.datetime.now()
+    now_ts = now_dt.timestamp()
+    three_days_ago = now_ts - 3 * 86400
+    first_of_month = now_dt.replace(day=1, hour=12, minute=0, second=0, microsecond=0)
+    last_month_dt = (first_of_month - dt.timedelta(days=1)).replace(day=15)
+    old_ts = (first_of_month - dt.timedelta(days=400)).timestamp()
+    arena = ArenaBuilder()
+    d_root = arena.get_or_add_dir(r"C:\\")
+    d_proj = arena.get_or_add_dir(r"C:\Projects")
+    d_deep = arena.get_or_add_dir(r"C:\Projects\sub\nested")
+
+    arena.append_item(d_root, "boot.ini", False, 10, three_days_ago)
+    arena.append_item(d_proj, "alpha.py", False, 100, now_ts - 3600)
+    arena.append_item(d_deep, "very_long_filename_report.pdf", False, 2048, last_month_dt.timestamp())
+    arena.append_item(d_root, "archive.bak", False, 50, old_ts)
+    idx.replace_from_arena(arena, "Test", ("C:\\",), 0.01)
+
+    assert [idx.get_name(i) for i in execute_search(idx, SearchOptions(query="dm:last24h"))] == ["alpha.py"]
+    assert {idx.get_name(i) for i in execute_search(idx, SearchOptions(query="dm:last7d"))} == {
+        "boot.ini",
+        "alpha.py",
+    }
+    last_m_names = {idx.get_name(i) for i in execute_search(idx, SearchOptions(query="dm:lastmonth"))}
+    assert "very_long_filename_report.pdf" in last_m_names
+    assert "alpha.py" not in last_m_names
+    assert "archive.bak" not in last_m_names
+    ym = last_month_dt.strftime("%Y-%m")
+    assert "very_long_filename_report.pdf" in {
+        idx.get_name(i) for i in execute_search(idx, SearchOptions(query=f"dm:{ym}"))
+    }
+
+    assert [idx.get_name(i) for i in execute_search(idx, SearchOptions(query="parent:nested"))] == [
+        "very_long_filename_report.pdf"
+    ]
+    assert [idx.get_name(i) for i in execute_search(idx, SearchOptions(query="parent:proj*"))] == ["alpha.py"]
+    assert {idx.get_name(i) for i in execute_search(idx, SearchOptions(query="depth:0"))} == {
+        "boot.ini",
+        "archive.bak",
+    }
+    assert [idx.get_name(i) for i in execute_search(idx, SearchOptions(query="depth:>=2"))] == [
+        "very_long_filename_report.pdf"
+    ]
+    assert {idx.get_name(i) for i in execute_search(idx, SearchOptions(query="!depth:>1"))} == {
+        "boot.ini",
+        "alpha.py",
+        "archive.bak",
+    }
+    assert [idx.get_name(i) for i in execute_search(idx, SearchOptions(query="len:>20"))] == [
+        "very_long_filename_report.pdf"
+    ]
+
+    assert validate_search_query(SearchOptions(query="[unclosed", use_regex=True)) is not None
+    assert validate_search_query(SearchOptions(query="regex:[bad")) is not None
+    assert validate_search_query(SearchOptions(query="^alpha\\.py$", use_regex=True)) is None
+
+def test_export_csv_efu_and_json_and_ui_status(tmp_path: Path) -> None:
+    import csv
+    import json
+    from PyQt6.QtWidgets import QApplication
+    from ahswar.core.export import export_search_results
+    from ahswar.ui.window import AhswarWindow
+
+    idx = _sample_index()
+    rows = list(execute_search(idx, SearchOptions(query="main.py|Docs")) or [])
+
+    csv_file = tmp_path / "out.csv"
+    efu_file = tmp_path / "out.efu"
+    json_file = tmp_path / "out.json"
+    empty_json = tmp_path / "empty.json"
+
+    assert export_search_results(idx, rows, csv_file) == 2
+    assert export_search_results(idx, rows, efu_file) == 2
+    assert export_search_results(idx, rows, json_file) == 2
+    assert export_search_results(idx, [], empty_json) == 0
+
+    with csv_file.open("r", encoding="utf-8", newline="") as fp:
+        csv_rows = list(csv.reader(fp))
+    assert csv_rows[0] == ["Name", "Path", "Size", "Date Modified"]
+    assert len(csv_rows) == 3
+
+    with efu_file.open("r", encoding="utf-8", newline="") as fp:
+        efu_rows = list(csv.reader(fp))
+    assert efu_rows[0] == ["Filename", "Size", "Date Modified", "Date Created", "Attributes"]
+    assert efu_rows[2][1] == "" and efu_rows[2][4] == "16"
+
+    parsed = json.loads(json_file.read_text(encoding="utf-8"))
+    assert len(parsed) == 2
+    assert parsed[0]["name"] == "main.py" and parsed[0]["is_dir"] is False
+    assert parsed[1]["name"] == "Docs" and parsed[1]["size"] is None
+    assert json.loads(empty_json.read_text(encoding="utf-8")) == []
+
+    app = QApplication.instance() or QApplication([])
+    win = AhswarWindow(AppSettings(drives=[]))
+    win._index.replace_from_arena(ArenaBuilder(), "Test", ("C:\\",), 0.1)
+    win._settings.use_regex = True
+    win._search_input.setText("[broken")
+    win._run_search()
+    assert win._count_label.text().startswith("Invalid regex:")
+    win._stop_background_workers()
+    win.close()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_right
+import calendar
 import datetime as _dt
 import fnmatch
 import os
@@ -24,6 +25,8 @@ FILTERS: dict[str, frozenset[str] | None] = {
 }
 
 _SIZE_RE = re.compile(r"^(>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb|tb|k|m|g|t)?$", re.IGNORECASE)
+_INT_CMP_RE = re.compile(r"^(>=|<=|>|<|=)?\s*(\d+)$")
+_DM_REL_RE = re.compile(r"^(?:last)?(\d+)(min|m|h|d|w|mo|y)$", re.IGNORECASE)
 _UNITS = {
     "": 1,
     "b": 1,
@@ -35,6 +38,15 @@ _UNITS = {
     "gb": 1024**3,
     "t": 1024**4,
     "tb": 1024**4,
+}
+_DM_REL_SECS = {
+    "min": 60,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 7 * 86400,
+    "mo": 30 * 86400,
+    "y": 365 * 86400,
 }
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +108,45 @@ def _parse_size_predicate(expr: str) -> Callable[[int, bool], bool] | None:
         return lambda sz, is_d: (not is_d) and 0 <= sz <= target
     return lambda sz, is_d: (not is_d) and sz == target
 
+def _parse_int_cmp(expr: str) -> Callable[[int], bool] | None:
+    m = _INT_CMP_RE.match(expr.strip())
+    if not m:
+        return None
+    op = m.group(1) or "="
+    target = int(m.group(2))
+    if op == ">":
+        return lambda v: v > target
+    if op == ">=":
+        return lambda v: v >= target
+    if op == "<":
+        return lambda v: v < target
+    if op == "<=":
+        return lambda v: v <= target
+    return lambda v: v == target
+
+def _dir_depth(path_str: str) -> int:
+    clean = path_str.rstrip("\\")
+    if len(clean) == 2 and clean[1] == ":":
+        return 0
+    return clean.count("\\")
+
+def _parent_basename(path_str: str) -> str:
+    clean = path_str.rstrip("\\")
+    if len(clean) == 2 and clean[1] == ":":
+        return path_str
+    return clean.rsplit("\\", 1)[-1]
+
+def _range_cmp(op: str, start_ts: int, end_ts: int) -> Callable[[int], bool]:
+    if op == ">":
+        return lambda mt: mt >= end_ts
+    if op == ">=":
+        return lambda mt: mt >= start_ts
+    if op == "<":
+        return lambda mt: 0 < mt < start_ts
+    if op == "<=":
+        return lambda mt: 0 < mt < end_ts
+    return lambda mt: start_ts <= mt < end_ts
+
 def _parse_dm_predicate(expr: str) -> Callable[[int], bool] | None:
     low = expr.strip().lower()
     now = _dt.datetime.now()
@@ -111,12 +162,35 @@ def _parse_dm_predicate(expr: str) -> Callable[[int], bool] | None:
     if low == "thisweek":
         start = int((today_start - _dt.timedelta(days=today_start.weekday())).timestamp())
         return lambda mt: mt >= start
+    if low == "lastweek":
+        this_week = today_start - _dt.timedelta(days=today_start.weekday())
+        start = int((this_week - _dt.timedelta(days=7)).timestamp())
+        end = int(this_week.timestamp())
+        return lambda mt: start <= mt < end
     if low == "thismonth":
         start = int(today_start.replace(day=1).timestamp())
         return lambda mt: mt >= start
+    if low == "lastmonth":
+        first_this = today_start.replace(day=1)
+        last_prev = first_this - _dt.timedelta(days=1)
+        start = int(last_prev.replace(day=1).timestamp())
+        end = int(first_this.timestamp())
+        return lambda mt: start <= mt < end
     if low == "thisyear":
         start = int(today_start.replace(month=1, day=1).timestamp())
         return lambda mt: mt >= start
+    if low == "lastyear":
+        first_this = today_start.replace(month=1, day=1)
+        start = int(first_this.replace(year=first_this.year - 1).timestamp())
+        end = int(first_this.timestamp())
+        return lambda mt: start <= mt < end
+
+    rel_m = _DM_REL_RE.match(low)
+    if rel_m:
+        amount = int(rel_m.group(1))
+        unit = rel_m.group(2).lower()
+        cutoff = int(now.timestamp()) - amount * _DM_REL_SECS[unit]
+        return lambda mt: mt >= cutoff
 
     op = "="
     date_part = low
@@ -128,20 +202,39 @@ def _parse_dm_predicate(expr: str) -> Callable[[int], bool] | None:
 
     try:
         parsed = _dt.datetime.strptime(date_part, "%Y-%m-%d")
+        return _range_cmp(op, int(parsed.timestamp()), int((parsed + _dt.timedelta(days=1)).timestamp()))
+    except ValueError:
+        pass
+
+    try:
+        parsed_m = _dt.datetime.strptime(date_part, "%Y-%m")
+        days_in_month = calendar.monthrange(parsed_m.year, parsed_m.month)[1]
+        end_m = parsed_m + _dt.timedelta(days=days_in_month)
+        return _range_cmp(op, int(parsed_m.timestamp()), int(end_m.timestamp()))
     except ValueError:
         return None
 
-    day_start = int(parsed.timestamp())
-    day_end = int((parsed + _dt.timedelta(days=1)).timestamp())
-    if op == ">":
-        return lambda mt: mt >= day_end
-    if op == ">=":
-        return lambda mt: mt >= day_start
-    if op == "<":
-        return lambda mt: 0 < mt < day_start
-    if op == "<=":
-        return lambda mt: 0 < mt < day_end
-    return lambda mt: day_start <= mt < day_end
+def validate_search_query(options: SearchOptions) -> str | None:
+    raw_query = options.query.strip()
+    if not raw_query:
+        return None
+    rx_flags = 0 if options.match_case else re.IGNORECASE
+    if options.use_regex:
+        try:
+            re.compile(raw_query, rx_flags)
+        except re.error as exc:
+            return str(exc)
+        return None
+    for tok in tokenize_query(raw_query):
+        for branch in _split_or_branches(tok):
+            atom = branch[1:] if branch.startswith("!") and len(branch) > 1 else branch
+            low = atom.lower()
+            if low.startswith("regex:") and len(atom) > 6:
+                try:
+                    re.compile(atom[6:], rx_flags)
+                except re.error as exc:
+                    return str(exc)
+    return None
 
 def _find_blob_candidates(
     index: FileIndex,
@@ -381,6 +474,30 @@ def execute_search(
             dm_pred = _parse_dm_predicate(atom[3:])
             if dm_pred is not None:
                 return (lambda idx: cur_meta_ok and cur_meta_sz != -2 and dm_pred(cur_meta_mt)), True
+
+        if low.startswith("depth:") and len(atom) > 6:
+            depth_pred = _parse_int_cmp(atom[6:])
+            if depth_pred is not None:
+                matched_dids = {did for did, d in enumerate(dirs) if depth_pred(_dir_depth(d))}
+                return (lambda idx: dir_ids[idx] in matched_dids), False
+
+        if low.startswith("len:") and len(atom) > 4:
+            len_pred = _parse_int_cmp(atom[4:])
+            if len_pred is not None:
+                return (lambda idx: len_pred(len(item_name(idx)))), False
+
+        if low.startswith("parent:") and len(atom) > 7:
+            pat = atom[7:]
+            rx_flags = 0 if opts.match_case else re.IGNORECASE
+            if "*" in pat or "?" in pat:
+                p_rx = re.compile(fnmatch.translate(pat), rx_flags)
+                matched_dids = {did for did, d in enumerate(dirs) if p_rx.match(_parent_basename(d))}
+            elif opts.match_case:
+                matched_dids = {did for did, d in enumerate(dirs) if pat in _parent_basename(d)}
+            else:
+                pat_low = pat.lower()
+                matched_dids = {did for did, d in enumerate(dirs) if pat_low in _parent_basename(d).lower()}
+            return (lambda idx: dir_ids[idx] in matched_dids), False
 
         force_path = False
         text = atom

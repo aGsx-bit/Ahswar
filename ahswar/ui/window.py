@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import gc
 import os
 import threading
@@ -37,9 +36,10 @@ from PyQt6.QtWidgets import (
 
 from .. import __app_name__, __tagline__, __version__
 from ..core.db import load_index, save_index
+from ..core.export import export_search_results
 from ..core.models import FileIndex
 from ..core.ntfs import UsnJournalWatcher, scan_ntfs_drives
-from ..core.query import FILTERS, SearchOptions, execute_search
+from ..core.query import FILTERS, SearchOptions, execute_search, validate_search_query
 from ..core.scanner import DirectoryChangesWatcher, scan_drives_fast
 from ..core.settings import AppSettings
 from ..core.win32 import (
@@ -366,7 +366,7 @@ class AhswarWindow(QMainWindow):
         rescan_act.triggered.connect(self.start_full_scan)
         file_menu.addAction(rescan_act)
 
-        export_act = QAction("Export Results (CSV / EFU)...", self)
+        export_act = QAction("Export Results (CSV / JSON / EFU)...", self)
         export_act.setShortcut(QKeySequence("Ctrl+E"))
         export_act.triggered.connect(self._export_results)
         file_menu.addAction(export_act)
@@ -386,6 +386,11 @@ class AhswarWindow(QMainWindow):
         copy_name_act = QAction("Copy Name", self)
         copy_name_act.triggered.connect(self._copy_selected_names)
         edit_menu.addAction(copy_name_act)
+
+        copy_dir_act = QAction("Copy Folder Path", self)
+        copy_dir_act.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        copy_dir_act.triggered.connect(self._copy_selected_folders)
+        edit_menu.addAction(copy_dir_act)
 
         edit_menu.addSeparator()
         select_all_act = QAction("Select All\tCtrl+A", self)
@@ -1107,6 +1112,8 @@ class AhswarWindow(QMainWindow):
         f_name = self._filter_combo.currentText()
         if not q and f_name == "Everything":
             msg = f"{shown:,} folders  •  {st.total_items:,} objects indexed  (type to search all files)"
+        elif shown == 0 and q and (rx_err := validate_search_query(self._current_search_options())):
+            msg = f"Invalid regex: {rx_err}"
         elif shown == st.total_items:
             msg = f"{st.total_items:,} objects  ({st.total_files:,} files, {st.total_folders:,} folders)"
         else:
@@ -1382,45 +1389,21 @@ class AhswarWindow(QMainWindow):
             self,
             "Export Search Results",
             os.path.join(os.path.expanduser("~"), "Desktop", "ahswar_export.csv"),
-            "CSV Files (*.csv);;Everything File List (*.efu)",
+            "CSV Files (*.csv);;JSON Files (*.json);;Everything File List (*.efu)",
         )
         if not out_path:
             return
-        is_efu = out_path.lower().endswith(".efu")
         total_rows = self._model.result_count()
-        model_ver = self._model.arena_version
-        model_rows = self._model._rows
         show_wait = total_rows > 5000
         if show_wait:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            with open(out_path, "w", newline="", encoding="utf-8") as fp:
-                writer = csv.writer(fp)
-                if is_efu:
-                    writer.writerow(["Filename", "Size", "Date Modified", "Date Created", "Attributes"])
-                else:
-                    writer.writerow(["Name", "Path", "Size", "Date Modified"])
-
-                for base in range(0, total_rows, 4096):
-                    end = min(total_rows, base + 4096)
-                    batch_out: list[list] = []
-                    with self._index.lock:
-                        if self._index.arena_version != model_ver:
-                            break
-                        for row in range(base, end):
-                            iid = model_rows[row]
-                            if iid >= self._index.count or not self._index.is_active(iid):
-                                continue
-                            is_d = self._index.is_dir(iid)
-                            sz = max(0, self._index.sizes[iid])
-                            mt = int(self._index.mtimes[iid])
-                            if is_efu:
-                                attrs = 16 if is_d else 0
-                                batch_out.append([self._index.full_path(iid), "" if is_d else sz, mt, mt, attrs])
-                            else:
-                                batch_out.append([self._index.get_name(iid), self._index.get_dir(iid), sz, mt])
-                    if batch_out:
-                        writer.writerows(batch_out)
+            export_search_results(
+                self._index,
+                self._model._rows,
+                out_path,
+                arena_version=self._model.arena_version,
+            )
         finally:
             if show_wait:
                 QApplication.restoreOverrideCursor()
@@ -1500,7 +1483,10 @@ class AhswarWindow(QMainWindow):
             "  ext:py;js;ts    Match extensions\n"
             "  file: / folder: Match files or folders only\n"
             "  size:>10mb      Filter by file size (<, >, <=, >=, empty)\n"
-            "  dm:today        Date modified (today, yesterday, thisweek, >YYYY-MM-DD)\n"
+            "  dm:today        Date modified (today, last7d, last24h, lastmonth, 2026-11, >YYYY-MM-DD)\n"
+            "  parent:src      Match immediate parent folder name\n"
+            "  depth:<=2       Match folder nesting depth\n"
+            "  len:>24         Filter by filename character length\n"
             "  path:desktop    Match inside full folder path\n"
             "  regex:^foo.*    Regular expression",
         )

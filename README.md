@@ -21,9 +21,10 @@ Created by **Mahamad** ([`@aGsx-bit`](https://github.com/aGsx-bit)).
   - `ext:py;js;ts`: extension filter
   - `file:` / `folder:`: files or folders only
   - `size:>10mb`, `size:empty`: size filter
-  - `dm:today`, `dm:thisweek`, `dm:>2026-01-01`: date modified filter
+  - `dm:today`, `dm:last7d`, `dm:24h`, `dm:2026-11`, `dm:>2026-01-01`: date modified filter
+  - `parent:desktop`, `depth:<=2`, `len:>24`: parent folder, path depth, and filename length filters
   - `path:desktop`, `regex:^foo.*`: path and regex matching
-- **Desktop Integration:** System tray minimize/restore, single-instance IPC pipe, optional Windows startup (`--background`), CSV/EFU export, Recycle Bin, Properties, and Open Terminal Here.
+- **Desktop Integration:** System tray minimize/restore, single-instance IPC pipe, optional Windows startup (`--background`), CSV/JSON/EFU export, Recycle Bin, Properties, and Open Terminal Here.
 - **Theme Support:** Dark theme with Royal Purple (`#662D91`) default accent and custom hex support under `Tools -> Options`.
 
 ## Quick Start
